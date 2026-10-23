@@ -438,10 +438,12 @@ export default class AuditedReport extends Template {
   // (checked via GET /api/v1/extensions)
   public requiredBackendExtensions = ['tokenizable-certificate'];
 
-  // Hide the template unless the connected wallet holds an active credential
-  // of every listed type (checked via GET /api/v1/credential/{issuer}?type={type};
-  // see the Identity binding section below)
+  // Render certificates with this template only if their issuer holds an active
+  // credential of every listed type (checked at display time via
+  // GET /api/v1/credential/{issuer}?type={type}). See the Identity binding section below.
+  // Credential types are self-declared, so also require a verified KERI binding.
   public requiredCredentials = ['ISO9001'];
+  public requireVerifiedCredentials = true;
 }
 ```
 
@@ -625,7 +627,7 @@ await client.issueCertificates(address, [
 
 **REVOKE** — same template, `t: 'REVOKE'`, `ct`, and `th: <hash of the AUTH cert>`.
 
-Without `o`/`p` or a configured verifier the credential is stored with `keriVerified: false` (normal for local dev). The backend takes the bound payment credential from the transaction signature, not from metadata, so bindings cannot be spoofed.
+Without `p` or a configured verifier the credential is stored with `keriVerified: false` (normal for local dev). The backend takes the bound payment credential from the transaction signature, not from metadata. `keriVerified: true` requires that the vLEI Verifier authorizes the AID and accepts `p` as the AID's signature of `cardano:<paymentCredential>`. Only the announcing wallet can revoke a credential.
 
 **Credential API:**
 - `GET /api/v1/credential/{paymentCredential}` — all active credentials for a wallet (404 if none)
