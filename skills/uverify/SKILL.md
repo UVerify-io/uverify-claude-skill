@@ -87,9 +87,13 @@ const result = await client.apps.issueLaboratoryReport(address, [{
 // Certificate of Insurance
 await client.apps.issueCertificateOfInsurance(address, { /* policy fields */ });
 
-// Agent Receipt (Legal Context Protocol — anchors terms an AI agent accepted)
+// Agent Receipt (Legal Context Protocol: anchors the terms an AI agent accepted).
+// TypeScript SDK only, not yet in Python or Java.
 await client.apps.issueAgentReceipt(address, {
-  terms: 'https://shop.example.com/terms.md', transactionId: 'order-8841',
+  transactionId: 'order-8841',
+  terms: 'https://shop.example.com/terms.md',
+  atrHash: '0x' + sha256(termsDocument),   // required, 0x-prefixed SHA-256 of the terms
+  // optional: termsFormat, acceptanceRequired, returns, contact, api, disputeResolution
 });
 
 // Tokenizable Certificate (requires the tokenizable-certificate backend extension)
@@ -218,12 +222,12 @@ Requires Java 11+.
 <dependency>
     <groupId>io.uverify</groupId>
     <artifactId>uverify-sdk</artifactId>
-    <version>0.1.3</version>
+    <version>0.1.6</version>
 </dependency>
 ```
 ```groovy
 // Gradle
-implementation 'io.uverify:uverify-sdk:0.1.3'
+implementation 'io.uverify:uverify-sdk:0.1.6'
 ```
 
 ```java
@@ -420,7 +424,12 @@ public buildTransaction = async (params: BuildTransactionParams): Promise<string
   const response = await fetch(`${params.backendUrl}/api/v1/transaction/build`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: 'default', address: params.address, certificates: [{ hash: params.hash, metadata: params.metadata }] }),
+    body: JSON.stringify({
+      type: 'default',
+      address: params.address,
+      // the backend expects metadata as a JSON string, not an object
+      certificates: [{ hash: params.hash, metadata: JSON.stringify(params.metadata) }],
+    }),
   });
   const { unsignedTransaction } = await response.json();
   return unsignedTransaction;
@@ -484,6 +493,8 @@ uv run sandbox.py restart
 
 After editing, run `node config.js` in `uverify-ui`, then restart/rebuild.
 
+An entry can also carry `"ogImage": "public/og-image.png"` (path relative to the template repository root, 1200 x 630 px) to give the template its own social preview image. Without it, previews fall back to the default image.
+
 **To publish to app.uverify.io:** open a PR against `UVerify-io/uverify-ui` adding a `repository` entry. Use the *Add External Template* issue template first.
 
 ### Activating your template
@@ -492,6 +503,22 @@ Set `uverify_template_id` in your certificate metadata at notarization time (fir
 ```json
 { "uverify_template_id": "myTemplate", "recipient": "Jane Doe" }
 ```
+
+`uv_tid` is a short alias that saves on-chain bytes (`{ "uv_tid": "myTemplate" }`). When both keys are present, `uv_tid` wins. Keys with the `uverify_` or `uv_og_` prefix and the exact key `uv_tid` are reserved: update policies treat them as control data, not content, and `accumulate` updates cannot add them.
+
+### Sharing and short links
+
+Every certificate has a short link `https://go.uverify.io/{code}` with no registration step. The code is the top 59 bits of the certificate hash in base62, always 10 characters. Social crawlers get an Open Graph preview page, people get redirected to the certificate page. Optional metadata keys shape the preview card:
+
+| Key | Purpose |
+|---|---|
+| `uv_og_title` | Preview title, supports `{param}` placeholders |
+| `uv_og_desc` | Preview description, supports `{param}` placeholders |
+| `uv_og_img` | HTTPS URL of an image that replaces the template image |
+
+A placeholder such as `{name}` is filled from the `?name=` URL parameter only when `uv_url_name` in the metadata equals its SHA-256 hash. Unverified values never reach a preview.
+
+Built-in templates opt into the share dialog by rendering the `CertificateShare` component. External templates cannot import it yet (repository templates resolve only their own files and `@uverify/core`), so they build their own share controls around the short link.
 
 ---
 
@@ -527,10 +554,19 @@ A Bootstrap Datum is a provisioned config that unlocks:
 
 Contact hello@uverify.io or join https://discord.gg/Dvqkynn6xc to get one provisioned.
 
-Once you have a Bootstrap Datum, pass the `stateId` to `issueCertificates`:
+Once you have a Bootstrap Datum, pass its token name to `issueCertificates` (the last argument `stateId` in TypeScript, `state_id` in Python, the second argument in Java). The wallet forks a state from that datum on first use and updates the same state afterwards:
 ```ts
-const txHash = await client.issueCertificates(address, certificates, undefined, 'your-bootstrap-state-id');
+const txHash = await client.issueCertificates(address, certificates, undefined, 'your-bootstrap-token-name');
 ```
+
+The backend selects the datum from `bootstrapDatum.name` and ignores `stateId`. SDK releases before TypeScript 0.1.9, Python 0.1.9 and Java 0.1.7 only send `stateId`, so the backend silently falls back to the cheapest public datum. With those versions, build through `.core` and set the name yourself:
+```ts
+await client.core.buildTransaction({
+  type: 'default', address, certificates,
+  bootstrapDatum: { name: 'your-bootstrap-token-name' },
+});
+```
+Always name the datum explicitly. When several datums have the same fee structure, the backend's automatic choice is whichever was registered first.
 
 ---
 
@@ -541,6 +577,10 @@ Never store personal data directly in on-chain metadata — it cannot be removed
 - Store a hashed version of the display name on-chain (e.g. `uv_url_name: sha256(name)`)
 - The SDK `.apps` helpers handle this automatically and return a `verifyUrl` with `?name=Jane+Doe` appended
 - The certificate page reveals the name only if `sha256(url_param)` matches the on-chain hash
+
+Plain names can be brute-forced from their hash. Salt guessable values as `value~salt` (6 to 8 random alphanumeric characters are enough) and hash the full string: `uv_url_name: sha256("Jane Doe~x7Rk2p")`, link with `?name=Jane%20Doe~x7Rk2p`. Every UVerify display crops at the last `~`. The `.apps` helpers hash the plain value without a salt, so issue through `issueCertificates` when the values are guessable.
+
+Query parameters are visible to everyone who sees a shared link. Share the bare short link publicly and send the link with parameters only to the person it names.
 
 ---
 
@@ -594,11 +634,21 @@ A plan is a JSON object mapping metadata field names to generators:
 }
 ```
 
-Field types: `static`, `one-of`, `random-bool`, `random-number` (`range: {min, max}`), `random-string` (regex-like template: character classes, `.`, `{n}`, `{n,m}`, `+`, `*`, literals). Generated files are named by the SHA-256 of their content, which is also the certified hash.
+Field types: `static`, `one-of`, `random-bool`, `random-number` (`range: {min, max}`), `random-string` (regex-like template: character classes, `.`, `{n}`, `{n,m}`, `+`, `*`, literals), and `sequence` (`values` list, the nth file gets `values[n % length]`). All `sequence` fields advance together, so parallel arrays reproduce rows of a real dataset. Set `--amount` to the array length to emit each row once.
+
+Any field can add `"hash": "sha256"` so only the hash of the generated value goes on-chain, and `"salt": <bytes>` to append `~<random hex>` before hashing. This is the `uv_url_*` privacy pattern:
+
+```json
+{ "uv_url_name": { "type": "sequence", "hash": "sha256", "salt": 8, "values": ["Jane Doe", "John Roe"] } }
+```
+
+The plain values land in `sandbox/simulator/reveal.json` (gitignored), keyed by certificate hash, for building the private links (`/verify/<hash>?name=Jane%20Doe~899ec47eca46dc2a`). `sandbox/simulator/bind-issuer-identity.ts` issues an `IdentityAuth` certificate from the simulator wallet, so templates can show a verified issuer.
+
+Generated files are named by the SHA-256 of their content, which is also the certified hash.
 
 Results land in `sandbox/simulator/results.json` with per-transaction `feeLovelace`/`feeAda` (read from the actual transaction CBOR) plus totals. The run is re-entrant: already-submitted hashes are skipped on restart. A wallet is auto-created in `wallet.txt` and funded from the faucet.
 
-**Fee estimation workflow:** run the same plan at several `--batch-size` values and compare `totalFeeAda / totalCertificates`. Batching amortizes fixed overhead, but two limits cap it: the Bootstrap Datum's `batch_size` (validator rejects larger batches) and the ExUnits budget (validator cost grows quadratically with total certificate payload, capping practical batches at roughly 5–60 depending on metadata size). The devnet uses standard Cardano fee parameters, so results closely approximate preprod/mainnet.
+**Fee estimation workflow:** run the same plan at several `--batch-size` values and compare `totalFeeAda / totalCertificates`. Batching amortizes fixed overhead, but limits cap it: the Bootstrap Datum's `batch_size` (the build endpoint rejects larger batches with `BATCH_SIZE_EXCEEDED`), the protocol's maximum transaction size (`TRANSACTION_TOO_LARGE`), and the ExUnits budget (validator cost grows quadratically with total certificate payload, capping practical batches at roughly 5–60 depending on metadata size). The devnet uses standard Cardano fee parameters, so results closely approximate preprod/mainnet.
 
 ---
 
@@ -646,7 +696,7 @@ Response: `{ authHash, credentialType, keriAid, txHash, active, keriVerified, ac
 
 - App: https://app.uverify.io
 - API (Swagger): https://api.uverify.io/v1/api-docs
-- Docs: https://docs.uverify.io (sandbox: /sandbox, simulation: /sandbox/simulation, identity: /identity, update policies: /templates/update-policies)
+- Docs: https://docs.uverify.io (sandbox: /sandbox, simulation: /sandbox/simulation, identity: /identity, update policies: /templates/update-policies, short links: /short-links)
 - Template repo: https://github.com/UVerify-io/uverify-ui-template
 - Examples + sandbox: https://github.com/UVerify-io/uverify-examples
 - Discord: https://discord.gg/Dvqkynn6xc
